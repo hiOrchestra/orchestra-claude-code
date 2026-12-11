@@ -452,3 +452,29 @@ test('at the person\'s next prompt: what the main conversation left, once, as co
   // A session that never used Orchestra: nothing at a prompt.
   assert.strictEqual(prompt('s-prompted-none'), null);
 });
+
+test('a commit this Orchestra will not link (BAD_COMMIT) is handled: one line, never pending again; other refusals stay pending (0.1.4)', () => {
+  const dir = repo('unlinkable');
+  const sid = 's-unlinkable';
+  focus(sid, dir, 'AP-14');
+  const c = commit(sid, dir, 'Textos');
+  const call = JSON.parse(ctxOf(c.post).split('trabajo_commit ')[1]);
+  update(sid, dir, 'AP-14');
+  // Production, 2026-12-11: a company's own repo, refused for good.
+  const refusal = { id: 'AP-14', linked: false, code: 'BAD_COMMIT', error: 'Only hiOrchestra\'s repos are tracked here (that commit is acme\'s).' };
+  // A refusal a retry changes first: still pending.
+  run('PostToolUse', mcp('trabajo_commit', { commits: call.commits }, { linked: false, code: 'NO_CURRENT_TASK', error: 'x' }, { session_id: sid, cwd: dir }));
+  assert.strictEqual(said(stopNow(sid)), 'Orchestra: AP-14 needs 1 commit linked.', 'NO_CURRENT_TASK: doing it right links it');
+  const r = run('PostToolUse', mcp('trabajo_commit', { id: 'AP-14', commits: call.commits }, refusal, { session_id: sid, cwd: dir }));
+  assert.strictEqual(ctxOf(r), 'Orchestra: this Orchestra can\'t link that commit yet; leave it in a comment.');
+  assert.strictEqual(stopNow(sid), null, 'handled: the stop never asks for it again');
+  assert.strictEqual(prompt(sid), null, 'nor the next prompt');
+  const again = run('PostToolUse', mcp('trabajo_commit', { id: 'AP-14', commits: call.commits }, refusal, { session_id: sid, cwd: dir }));
+  assert.strictEqual(ctxOf(again), null, 'said once');
+  // Several at once: only the refused one is handled; the linked one is linked.
+  const c2 = commit(sid, dir, 'Más');
+  const c3 = commit(sid, dir, 'Y más');
+  update(sid, dir, 'AP-14');
+  run('PostToolUse', mcp('trabajo_commit', { id: 'AP-14', commits: [{ repo: 'acme/x', sha: c2.sha }, { repo: 'acme/x', sha: c3.sha }] }, { id: 'AP-14', results: [{ linked: false, code: 'BAD_COMMIT' }, { linked: false, code: 'SERVER_ERROR' }] }, { session_id: sid, cwd: dir }));
+  assert.strictEqual(said(stopNow(sid)), 'Orchestra: AP-14 needs 1 commit linked.', 'the one that failed otherwise stays pending');
+});

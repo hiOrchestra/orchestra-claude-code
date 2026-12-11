@@ -258,6 +258,11 @@ function markOrchestra(toplevel) {
   write(reposFile(), { ...store, orchestra: [...list, { toplevel: r.toplevel, ...(r.remote ? { remote: r.remote } : {}), at: new Date().toISOString() }].slice(-500) });
   return true;
 }
+/** trabajo_commit refusals no retry changes: the commit is handled, not pending (PYT-418, add-on 0.1.4). */
+const UNLINKABLE = ['BAD_COMMIT'];
+const UNLINKABLE_NOTE = 'Orchestra: this Orchestra can\'t link that commit yet; leave it in a comment.';
+/** A commit still to link: not linked, and not one this Orchestra refused for good. */
+const unlinked = (c) => !c.linked && !c.unlinkable;
 const NOT_LINKED_NOTE = 'Orchestra: this repo isn\'t linked to any Orchestra task. If this work is for the person\'s company, take its task with trabajo_focus and link the commit; if not, nothing to do.';
 
 // ── A shell command, read as far as needed: its pieces, and which are `git commit` / `git push` ─────────────────────
@@ -554,7 +559,7 @@ function postBash(h, st, event) {
   // Pushed with commits still unlinked: said again.
   const cmd = h.tool_input && h.tool_input.command;
   if (!made.length && gitCommands(cmd, h.cwd || process.cwd()).some((g) => g.sub === 'push')) {
-    const open = st.commits().filter((c) => !c.linked);
+    const open = st.commits().filter(unlinked);
     if (open.length) lines.push(`Orchestra: these commits are not linked to their task yet — call:\n${linkCalls(open).join('\n')}`);
   }
   if (lines.length) context(event, lines.join('\n'));
@@ -617,25 +622,38 @@ function postOrchestra(h, st, tool) {
     return 'comment-ignored';
   }
   if (tool === 'trabajo_commit') {
-    if (input.remove || a.code || (a.linked === false && !a.already)) return 'link-ignored';
+    if (input.remove) return 'link-ignored';
     const asked = Array.isArray(input.commits) && input.commits.length ? input.commits : [{ sha: input.sha, url: input.url, repo: input.repo }];
     const results = Array.isArray(a.results) ? a.results : null;
+    // A refusal that no retry changes (this Orchestra does not take that commit: BAD_COMMIT — production, 2026-12-11:
+    // «Only hiOrchestra's repos are tracked here» for a company's own repo): those commits are handled, never asked
+    // again (the Stop kept saying «AP-14 needs 1 commit linked»). Said once, in a line. Any other refusal
+    // (NO_CURRENT_TASK, AMBIGUOUS_TASK, a failure) leaves them pending: doing it right links them.
+    const whole = !results && (a.code || (a.linked === false && !a.already));
+    if (whole && !UNLINKABLE.includes(String(a.code || ''))) return 'link-ignored';
     let linked = 0;
+    let unlinkable = 0;
     for (const [n, c] of asked.entries()) {
-      const r = results ? results[n] : null;
-      if (r && r.linked === false && !r.already) continue;
+      const r = results ? results[n] : whole ? a : null;
+      const never = !!r && r.linked === false && !r.already && UNLINKABLE.includes(String(r.code || ''));
+      if (r && r.linked === false && !r.already && !never) continue;
       const sha = String(c.sha || (/([0-9a-f]{7,40})\/?$/i.exec(String(c.url || '')) || [])[1] || '').toLowerCase();
       if (sha.length < 7) continue;
-      for (const k of st.commits()) if (!k.linked && k.sha.startsWith(sha)) { st.putCommit({ ...k, linked: true, linkedTo: norm(a.id || input.id || k.task) }); markOrchestra(k.toplevel); linked += 1; }
+      for (const k of st.commits()) {
+        if (k.linked || k.unlinkable || !k.sha.startsWith(sha)) continue;
+        if (never) { st.putCommit({ ...k, unlinkable: String(r.code) }); unlinkable += 1; continue; }
+        st.putCommit({ ...k, linked: true, linkedTo: norm(a.id || input.id || k.task) }); markOrchestra(k.toplevel); linked += 1;
+      }
     }
-    return `linked ${linked}`;
+    if (unlinkable) context('PostToolUse', UNLINKABLE_NOTE);
+    return unlinkable ? `linked ${linked} unlinkable ${unlinkable}` : `linked ${linked}`;
   }
   return 'seen';
 }
 
 /** What is pending in the session: commits not linked, tasks with changes after their last update. */
 function pendingOf(st) {
-  const open = st.commits().filter((c) => !c.linked);
+  const open = st.commits().filter(unlinked);
   const stale = st.changedIds().filter((id) => st.changedSeq(id) > st.uptodateSeq(id)).sort();
   return { open, stale, key: (id) => `${id}@${st.uptodateSeq(id)}` };
 }
