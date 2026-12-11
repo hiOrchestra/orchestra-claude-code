@@ -1,0 +1,20 @@
+{
+  "name": "orchestra",
+  "owner": {
+    "name": "Orchestra"
+  },
+  "metadata": {
+    "description": "Orchestra's plugins for Claude Code.",
+    "version": "0.1.2"
+  },
+  "plugins": [
+    {
+      "name": "orchestra",
+      "description": "Keeps your coding assistant's work in Orchestra: a task taken before working, every commit linked to it, the task up to date before it stops.",
+      "author": {
+        "name": "Orchestra"
+      },
+      "source": "./"
+    }
+  ]
+}

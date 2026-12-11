@@ -1,0 +1,21 @@
+{
+  "description": "Orchestra: in a repo linked to Orchestra, no commit without a task taken (trabajo_focus), every commit linked to its task (trabajo_commit), a short reminder — once — when a task has real changes since its last update; says when Orchestra or this add-on has a new version. Only watches; never calls Orchestra.",
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/orchestra-hook.js\" SessionStart", "timeout": 5 }] }
+    ],
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/orchestra-hook.js\" PreToolUse", "timeout": 10 }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit", "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/orchestra-hook.js\" PostToolUse", "timeout": 10 }] },
+      { "matcher": "^mcp__.+__(trabajo_[a-z_]+|overview)$", "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/orchestra-hook.js\" PostToolUse", "timeout": 10 }] }
+    ],
+    "PostToolUseFailure": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/orchestra-hook.js\" PostToolUseFailure", "timeout": 10 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/orchestra-hook.js\" Stop", "timeout": 10 }] }
+    ]
+  }
+}
