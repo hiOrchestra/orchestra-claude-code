@@ -27,9 +27,15 @@
  *   - which task receives that work: the one bound to the repo and branch where it happened, else the only one this
  *     same agent (the main conversation, or a subagent) took. A subagent working elsewhere never makes the main
  *     conversation's task stale;
- *   - Stop: commits not linked yet, or a task with changes after its last update (by a sequence number, not the clock)
- *     → one short line, once per pending state. Never when stop_hook_active (it is already continuing because of a
- *     stop hook). Taking a task and changing nothing never blocks. Subagents are never stopped;
+ *   - what is left pending (commits not linked yet, a task with changes after its last update — by a sequence number,
+ *     not the clock) is told to the assistant only, as additionalContext the person never sees as a problem, once per
+ *     pending state: on the main conversation's next tool (what subagents left: their commits, tasks they changed —
+ *     also when an Agent / Task call returns), and at the person's next prompt (UserPromptSubmit: all of it). Never
+ *     into a subagent's context but for its own commits right after it commits;
+ *   - Stop, the last safety net: what is still pending in ONE short line («Orchestra: WB-4 needs its update and 3
+ *     commits linked.»), no JSON, no subjects, once per pending state, as additionalContext (not a block: the person
+ *     sees «Stop hook says», never «reported a problem»). Never when stop_hook_active. Taking a task and changing
+ *     nothing never says anything. Subagents are never stopped;
  *   - SessionStart: one line — the add-on and its version, and how it works.
  *
  * State, per session (subagents' hooks carry their parent's session_id, and their own agent_id): a directory of small
@@ -44,13 +50,15 @@
  *     commits/<sha>.json     a commit made here: { sha, repo, url, subject, task, toplevel, branch, at, linked }
  *     pending/<tool_use_id>.json  a Bash command about to run: { commits: [{ dir, toplevel, branch, head, task }], prints }
  *     stop.json              { said }: the pending things (commit shas, task@update) already said once at a stop
+ *     told.json              { said }: the pending things already told to the main conversation (context)
+ *     changedby/<ID>         who made its last real change: main, or the subagent's id
  *     noted/<repo>           a commit in a repository not linked to Orchestra was noted once (this session)
  *     versions.json          { first, said: [versions], addon }: Orchestra's version first seen, what was said
  *     log.jsonl              with ORCHESTRA_HOOK_DEBUG=1 (or config debug: true): one line per event — event, tool,
  *                            agent, decision; never any tool content
  * Across sessions: <data>/repos.json — { orchestra: [{ toplevel, remote }], notOrchestra: [{ toplevel, remote }] }.
  *
- * Usage: node orchestra-hook.js <SessionStart|PreToolUse|PostToolUse|PostToolUseFailure|Stop>  (the hook's JSON on stdin)
+ * Usage: node orchestra-hook.js <SessionStart|UserPromptSubmit|PreToolUse|PostToolUse|PostToolUseFailure|Stop>  (the hook's JSON on stdin)
  */
 const fs = require('fs');
 const os = require('os');
@@ -137,7 +145,8 @@ function State(sid) {
     tasks: () => list(path.join(dir, 'tasks')).map((f) => read(path.join(dir, 'tasks', f))).filter((t) => t && t.id),
     putTask: (t) => write(path.join(dir, 'tasks', `${safe(norm(t.id))}.json`), { ...t, id: norm(t.id) }),
     dropTask: (id) => rm(path.join(dir, 'tasks', `${safe(norm(id))}.json`)),
-    changed: (id) => { const n = nextSeq(dir); write(path.join(dir, 'changed', safe(norm(id))), String(n)); return n; },
+    changed: (id, by) => { const n = nextSeq(dir); write(path.join(dir, 'changedby', safe(norm(id))), by || 'main'); write(path.join(dir, 'changed', safe(norm(id))), String(n)); return n; },
+    changedBy: (id) => { const b = read(path.join(dir, 'changedby', safe(norm(id)))); return b ? String(b) : 'main'; },
     uptodate: (id) => { const n = nextSeq(dir); write(path.join(dir, 'uptodate', safe(norm(id))), String(n)); return n; },
     changedIds: () => list(path.join(dir, 'changed')),
     changedSeq: (id) => seqOf('changed', id),
@@ -149,6 +158,8 @@ function State(sid) {
     dropPending: (tid) => rm(path.join(dir, 'pending', `${safe(tid)}.json`)),
     stop: () => read(path.join(dir, 'stop.json'), {}) || {},
     putStop: (v) => write(path.join(dir, 'stop.json'), v),
+    told: () => { const t = read(path.join(dir, 'told.json'), {}); return t && Array.isArray(t.said) ? t.said : []; },
+    tell: (keys) => { if (!keys.length) return; const t = read(path.join(dir, 'told.json'), {}); const said = t && Array.isArray(t.said) ? t.said : []; write(path.join(dir, 'told.json'), { said: [...new Set([...said, ...keys])].slice(-500) }); },
   };
 }
 
@@ -380,7 +391,14 @@ function workTaskFor(st, { toplevel, branch, agentId }) {
 }
 
 const out = (o) => { process.stdout.write(JSON.stringify(o)); };
-const context = (event, text) => out({ hookSpecificOutput: { hookEventName: event, additionalContext: text } });
+/** What this event tells the assistant (additionalContext, never shown to the person as a problem): gathered, one output. */
+const told = { event: null, lines: [] };
+const context = (event, text) => { told.event = told.event || event; told.lines.push(text); };
+function flush() {
+  if (!told.lines.length) return;
+  out({ hookSpecificOutput: { hookEventName: told.event, additionalContext: told.lines.join('\n') } });
+  told.lines = [];
+}
 
 // ── The events ────────────────────────────────────────────────────────────────────────────────────────────────────
 function sessionStart() {
@@ -483,18 +501,20 @@ function captureCommits(h, st, plan) {
       seen.add(sha);
       const c = { sha, repo: remote || path.basename(p.toplevel), subject: (git(p.toplevel, ['log', '-1', '--format=%s', sha]) || '').slice(0, 300), task: p.task, toplevel: p.toplevel, branch: p.branch, agentId: h.agent_id || null, at: Date.now(), linked: false };
       st.putCommit(c);
-      st.changed(p.task);
+      st.changed(p.task, h.agent_id || null);
       if (p.mark) markOrchestra(p.toplevel);
       made.push(c);
     }
   }
+  // The main conversation is told right away (the link call after its command): it knows them already.
+  if (!h.agent_id) st.tell(made.map((c) => c.sha));
   return made;
 }
 
 /** The trabajo_commit calls that link these commits, one per task. */
-function linkCalls(commits) {
+function linkCalls(commits, { subjects = true } = {}) {
   const byTask = new Map();
-  for (const c of commits) byTask.set(c.task, [...(byTask.get(c.task) || []), { repo: c.repo, sha: c.sha, subject: c.subject }]);
+  for (const c of commits) byTask.set(c.task, [...(byTask.get(c.task) || []), { repo: c.repo, sha: c.sha, ...(subjects ? { subject: c.subject } : {}) }]);
   return [...byTask].map(([id, cs]) => `trabajo_commit ${JSON.stringify({ id, commits: cs })}`);
 }
 
@@ -516,7 +536,7 @@ function postBash(h, st, event) {
     for (const [toplevel, before] of Object.entries(prints)) {
       if (fingerprint(toplevel) === before.fp) continue;
       const id = workTaskFor(st, { toplevel, branch: git(toplevel, ['rev-parse', '--abbrev-ref', 'HEAD']) || before.branch, agentId: h.agent_id || null });
-      if (id && !touched.includes(id)) { st.changed(id); touched.push(id); }
+      if (id && !touched.includes(id)) { st.changed(id, h.agent_id || null); touched.push(id); }
       if (!id) touched.push(`(unbound ${path.basename(toplevel)})`);
     }
     decided.push(touched.length ? `changed ${touched.join(',')}` : (Object.keys(prints).length ? 'no-change' : 'no-repo'));
@@ -549,7 +569,7 @@ function postEdit(h, st) {
   if (repoKind(w.toplevel) !== 'orchestra') return 'not-orchestra-repo';
   const id = workTaskFor(st, { toplevel: w.toplevel, branch: w.branch, agentId: h.agent_id || null });
   if (!id) return 'unbound';
-  st.changed(id);
+  st.changed(id, h.agent_id || null);
   return `changed ${id}`;
 }
 
@@ -613,23 +633,64 @@ function postOrchestra(h, st, tool) {
   return 'seen';
 }
 
+/** What is pending in the session: commits not linked, tasks with changes after their last update. */
+function pendingOf(st) {
+  const open = st.commits().filter((c) => !c.linked);
+  const stale = st.changedIds().filter((id) => st.changedSeq(id) > st.uptodateSeq(id)).sort();
+  return { open, stale, key: (id) => `${id}@${st.uptodateSeq(id)}` };
+}
+const plural = (n, one, many) => (n === 1 ? one : many);
+
+/**
+ * The pending things the main conversation has not been told yet, as one short line (and the exact link calls, for the
+ * assistant only) — once per pending state. On a tool of the main conversation: what subagents left (their commits not
+ * linked, tasks they changed). At the person's next prompt: all of it. Never to a subagent.
+ */
+function nudge(h, st, { all }) {
+  if (h.agent_id || !st.isActive()) return null;
+  const p = pendingOf(st);
+  const said = new Set(st.told());
+  const commits = p.open.filter((c) => (all || c.agentId) && !said.has(c.sha));
+  const stale = p.stale.filter((id) => (all || st.changedBy(id) !== 'main') && !said.has(p.key(id)));
+  if (!commits.length && !stale.length) return null;
+  st.tell([...commits.map((c) => c.sha), ...stale.map(p.key)]);
+  const byTask = new Map();
+  for (const c of commits) byTask.set(c.task, (byTask.get(c.task) || 0) + 1);
+  const parts = [
+    ...[...byTask].map(([id, n]) => `link ${n} new ${plural(n, 'commit', 'commits')} to ${id}`),
+    ...stale.map((id) => `bring ${id} up to date (trabajo_update now/next, or close it)`),
+  ];
+  const lines = [`Orchestra: ${parts.join('; ')}.`];
+  if (commits.length) lines.push(...linkCalls(commits, { subjects: false }));
+  context(h.hook_event_name || 'PostToolUse', lines.join('\n'));
+  return `nudged ${[...byTask.keys(), ...stale].join(',')}`;
+}
+
+/**
+ * The last safety net, at a stop: what is still pending, in ONE short line without JSON or commit subjects, once per
+ * pending state — as additionalContext (the conversation goes on; the person sees «Stop hook says», not a problem).
+ */
 function stop(h, st) {
   if (!st.isActive()) return 'inactive';
   if (h.agent_id) return 'subagent'; // the main conversation reconciles
-  const open = st.commits().filter((c) => !c.linked);
-  const stale = st.changedIds().filter((id) => st.changedSeq(id) > st.uptodateSeq(id)).sort();
+  const { open, stale, key } = pendingOf(st);
   if (!open.length && !stale.length) { st.putStop({}); return 'clean'; }
   if (h.stop_hook_active) return 'pending-but-continuing'; // already continuing because of a stop hook: never again
   // Each pending thing — a commit unlinked, a task since its last update — is said once; only a new one is said again.
-  const items = [...open.map((c) => c.sha), ...stale.map((id) => `${id}@${st.uptodateSeq(id)}`)];
+  const items = [...open.map((c) => c.sha), ...stale.map(key)];
   const said = Array.isArray(st.stop().said) ? st.stop().said : [];
   if (items.every((i) => said.includes(i))) return 'pending-already-said';
   st.putStop({ said: items });
-  const lines = [];
-  if (stale.length) lines.push(`Orchestra: ${stale.join(', ')} ${stale.length === 1 ? 'has' : 'have'} changes since ${stale.length === 1 ? 'its' : 'their'} last update — trabajo_update ${stale.length === 1 ? 'it' : 'them'} (now/next) or close ${stale.length === 1 ? 'it' : 'them'}.`);
-  if (open.length) lines.push(`Orchestra: ${open.length === 1 ? 'a commit is' : `${open.length} commits are`} not linked yet — ${linkCalls(open).join(' ; ')}`);
-  out({ decision: 'block', reason: lines.join('\n') });
-  return `block ${[...stale, ...open.map((c) => c.sha.slice(0, 8))].join(',')}`;
+  const byTask = new Map();
+  for (const c of open) byTask.set(c.task, (byTask.get(c.task) || 0) + 1);
+  const ids = [...new Set([...stale, ...byTask.keys()])].sort();
+  const what = ids.map((id) => {
+    const n = byTask.get(id) || 0;
+    const needs = [...(stale.includes(id) ? ['its update'] : []), ...(n ? [`${n} ${plural(n, 'commit', 'commits')} linked`] : [])];
+    return `${id} needs ${needs.join(' and ')}`;
+  });
+  out({ hookSpecificOutput: { hookEventName: 'Stop', additionalContext: `Orchestra: ${what.join('; ')}.` } });
+  return `remind ${[...stale, ...open.map((c) => c.sha.slice(0, 8))].join(',')}`;
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -638,20 +699,27 @@ function handle(ev, h) {
   if (!h.session_id) return 'no-session';
   const st = State(h.session_id);
   if (ev === 'PreToolUse') return preToolUse(h, st);
+  if (ev === 'UserPromptSubmit') return nudge({ ...h, hook_event_name: 'UserPromptSubmit' }, st, { all: true }) || 'nothing-pending';
   if (ev === 'PostToolUse' || ev === 'PostToolUseFailure') {
-    const tool = toolOf(h.tool_name);
-    if (tool) {
-      if (ev !== 'PostToolUse') return 'orchestra-failed';
-      const decision = postOrchestra(h, st, tool);
-      const lines = versionLines(st, answerOf(h.tool_response));
-      if (lines.length) { context('PostToolUse', lines.join('\n')); return `${decision} versions`; }
-      return decision;
-    }
-    if (h.tool_name === 'Bash') return postBash(h, st, ev);
-    if (EDIT_TOOLS.includes(h.tool_name)) return ev === 'PostToolUse' ? postEdit(h, st) : 'edit-failed';
-    return 'ignored';
+    const decision = postTool(ev, h, st);
+    const n = nudge({ ...h, hook_event_name: ev }, st, { all: false });
+    return n ? `${decision} ${n}` : decision;
   }
   if (ev === 'Stop') return stop(h, st);
+  return 'ignored';
+}
+
+function postTool(ev, h, st) {
+  const tool = toolOf(h.tool_name);
+  if (tool) {
+    if (ev !== 'PostToolUse') return 'orchestra-failed';
+    const decision = postOrchestra(h, st, tool);
+    const lines = versionLines(st, answerOf(h.tool_response));
+    if (lines.length) { context('PostToolUse', lines.join('\n')); return `${decision} versions`; }
+    return decision;
+  }
+  if (h.tool_name === 'Bash') return postBash(h, st, ev);
+  if (EDIT_TOOLS.includes(h.tool_name)) return ev === 'PostToolUse' ? postEdit(h, st) : 'edit-failed';
   return 'ignored';
 }
 
@@ -660,6 +728,7 @@ function main(event, raw) {
   try { h = JSON.parse(raw || '{}') || {}; } catch { return; }
   const ev = event || h.hook_event_name;
   const decision = handle(ev, h);
+  flush();
   debugLog(h, ev, decision);
 }
 

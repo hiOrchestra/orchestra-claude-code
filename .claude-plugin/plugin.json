@@ -1,6 +1,6 @@
 {
   "name": "orchestra",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Keeps your coding assistant's work in Orchestra: a task taken before working, every commit linked to it, the task up to date before it stops. No credentials: it only watches the assistant's own Orchestra MCP calls.",
   "author": {
     "name": "Orchestra"

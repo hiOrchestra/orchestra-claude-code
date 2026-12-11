@@ -55,6 +55,18 @@ function commit(sid, dir, msg = 'change', { extra = '', agent = null, file = `f$
 }
 const denied = (r) => r && r.hookSpecificOutput && r.hookSpecificOutput.permissionDecision === 'deny' ? r.hookSpecificOutput.permissionDecisionReason : null;
 const stopNow = (sid, active = false) => run('Stop', { session_id: sid, hook_event_name: 'Stop', stop_hook_active: active });
+/** What a stop says: one line of context for the assistant (never a block, never JSON or commit subjects). */
+const said = (r) => {
+  if (!r) return null;
+  assert.strictEqual(r.decision, undefined, 'never a block');
+  const line = r.hookSpecificOutput.additionalContext;
+  assert.strictEqual(r.hookSpecificOutput.hookEventName, 'Stop');
+  assert.strictEqual(line.split('\n').length, 1, 'one line');
+  assert.ok(!/[{}]|trabajo_commit/.test(line), `no JSON, no link call: ${line}`);
+  return line;
+};
+const prompt = (sid) => run('UserPromptSubmit', { session_id: sid, hook_event_name: 'UserPromptSubmit', prompt: 'next' });
+const ctxOf = (r) => (r && r.hookSpecificOutput && r.hookSpecificOutput.additionalContext) || null;
 const focus = (sid, dir, id, agent) => run('PostToolUse', mcp('trabajo_focus', { id }, { focused: { id } }, { session_id: sid, cwd: dir, ...(agent ? { agent_id: agent } : {}) }));
 const update = (sid, dir, id) => run('PostToolUse', mcp('trabajo_update', { id, now: 'n', next: 'x', comment: 'c' }, { updated: true }, { session_id: sid, cwd: dir }));
 const comment = (sid, dir, id) => run('PostToolUse', mcp('trabajo_comment', { id, body: 'c' }, { commented: true }, { session_id: sid, cwd: dir }));
@@ -121,10 +133,7 @@ test('a commit without a task is denied; with one it passes, is captured, and th
   const call = JSON.parse(ctx.split('trabajo_commit ')[1]);
   assert.deepStrictEqual(call, { id: 'WB-4', commits: [{ repo: 'git@github.com:acme/web.git', sha: ok.sha, subject: 'La portada' }] });
 
-  const blocked = stopNow(sid);
-  assert.strictEqual(blocked.decision, 'block');
-  assert.match(blocked.reason, new RegExp(ok.sha));
-  assert.match(blocked.reason, /WB-4 has changes since its last update — trabajo_update it \(now\/next\) or close it/);
+  assert.strictEqual(said(stopNow(sid)), 'Orchestra: WB-4 needs its update and 1 commit linked.');
   assert.strictEqual(stopNow(sid, true), null, 'continuing because of a stop hook: never blocked again');
   assert.strictEqual(stopNow(sid), null, 'the same pending state is said once');
 
@@ -135,7 +144,7 @@ test('a commit without a task is denied; with one it passes, is captured, and th
 
   // An edit after the update is work again: said once.
   edit(sid, dir);
-  assert.match(stopNow(sid).reason, /WB-4/);
+  assert.strictEqual(said(stopNow(sid)), 'Orchestra: WB-4 needs its update.');
   assert.strictEqual(stopNow(sid), null);
 });
 
@@ -159,21 +168,19 @@ test('focus + an edit → one block; after the update no block; more read-only b
   const sid = 's-flow';
   focus(sid, dir, 'FL-1');
   edit(sid, dir);
-  const b = stopNow(sid);
-  assert.strictEqual(b.decision, 'block');
-  assert.strictEqual(b.reason.split('\n').length, 1, 'a single short line');
+  assert.strictEqual(said(stopNow(sid)), 'Orchestra: FL-1 needs its update.');
   update(sid, dir, 'FL-1');
   assert.strictEqual(stopNow(sid), null);
   bash(sid, dir, 'cat a.txt; git diff; ls');
   assert.strictEqual(stopNow(sid), null, 'read-only after the update');
   bash(sid, dir, 'echo more >> a.txt');
-  assert.match(stopNow(sid).reason, /FL-1 has changes/);
+  assert.match(said(stopNow(sid)), /FL-1 needs its update/);
   assert.strictEqual(stopNow(sid), null, 'once');
   bash(sid, dir, 'echo again >> a.txt', 'a file already modified, modified again');
   assert.strictEqual(stopNow(sid), null, 'still the same pending state since the last update');
   comment(sid, dir, 'FL-1');
   bash(sid, dir, 'echo and-again >> a.txt');
-  assert.match(stopNow(sid).reason, /FL-1/, 'a comment brought it up to date; a change after it is new');
+  assert.match(said(stopNow(sid)), /FL-1/, 'a comment brought it up to date; a change after it is new');
 });
 
 test('the live sequence (2026-12-11): focus, a subagent works in another repo, stop, update, the subagent goes on, stop → the second stop does not block', () => {
@@ -192,8 +199,7 @@ test('the live sequence (2026-12-11): focus, a subagent works in another repo, s
   // Its commits still go to the only task held, and are said once.
   const c = commit(sid, other, 'AP-12: from the subagent', { agent: 'ag-bg' });
   assert.match(c.post.hookSpecificOutput.additionalContext, /"id":"AP-12"/);
-  const s = stopNow(sid);
-  assert.match(s.reason, new RegExp(c.sha));
+  assert.strictEqual(said(stopNow(sid)), 'Orchestra: AP-12 needs its update and 1 commit linked.');
   assert.strictEqual(stopNow(sid), null);
 });
 
@@ -204,7 +210,7 @@ test('stop_hook_active: never blocks, even with a new pending state; that state 
   edit(sid, dir);
   assert.strictEqual(stopNow(sid, true), null);
   assert.strictEqual(stopNow(sid, true), null);
-  assert.strictEqual(stopNow(sid).decision, 'block');
+  assert.ok(said(stopNow(sid)));
   assert.deepStrictEqual(H.placesOf('cd sub && ls; git -C ../x status', '/r').sort(), ['/r', '/r/sub', '/r/x'].sort());
 });
 
@@ -222,7 +228,7 @@ test('the debug log: one line per event, the decision, no tool content', () => {
   r('Stop', { session_id: sid, hook_event_name: 'Stop', stop_hook_active: false });
   const raw = fs.readFileSync(path.join(DATA, 'sessions', sid, 'log.jsonl'), 'utf8');
   const lines = raw.trim().split('\n').map((l) => JSON.parse(l));
-  assert.deepStrictEqual(lines.map((l) => [l.event, l.decision]), [['PostToolUse', 'took DB-1'], ['PreToolUse', 'printed 1'], ['PostToolUse', 'changed DB-1'], ['Stop', 'block DB-1']]);
+  assert.deepStrictEqual(lines.map((l) => [l.event, l.decision]), [['PostToolUse', 'took DB-1'], ['PreToolUse', 'printed 1'], ['PostToolUse', 'changed DB-1'], ['Stop', 'remind DB-1']]);
   assert.doesNotMatch(raw, /secret-content/);
 });
 
@@ -269,8 +275,11 @@ test('two subagents committing at the same time: no commit is lost', async () =>
   const recs = sessionFiles(sid, 'commits').map((f) => JSON.parse(fs.readFileSync(path.join(DATA, 'sessions', sid, 'commits', f), 'utf8')));
   assert.deepStrictEqual(recs.map((c) => c.sha).sort(), [...shas].sort());
   assert.deepStrictEqual(recs.map((c) => c.task).sort(), ['PA-1', 'PA-2', 'PA-3', 'PA-4']);
-  const stopped = run('Stop', { session_id: sid, hook_event_name: 'Stop', stop_hook_active: false });
-  for (const s of shas) assert.match(stopped.reason, new RegExp(s), 'every one waits to be linked');
+  // The main conversation hears of them on its next prompt, with the exact calls (context only)…
+  const told = ctxOf(prompt(sid));
+  for (const s of shas) assert.ok(told.includes(s), 'every one waits to be linked');
+  // …and the stop says it in one short line.
+  assert.strictEqual(said(run('Stop', { session_id: sid, hook_event_name: 'Stop', stop_hook_active: false })), 'Orchestra: PA-1 needs its update and 1 commit linked; PA-2 needs its update and 1 commit linked; PA-3 needs its update and 1 commit linked; PA-4 needs its update and 1 commit linked.');
 });
 
 test('a commit followed by a failing command (PostToolUseFailure) is still captured; a released task is not a commit\'s', () => {
@@ -404,4 +413,42 @@ test('versions: Orchestra updated mid-session → reconnect, once per new versio
   assert.strictEqual(ctxOf(run('PostToolUse', mcp('trabajo_mine', {}, { pluginLatest: '0.0.1' }, { session_id: 's-versions-old', cwd: dir }))), '', 'an older one: nothing');
   // An answer without versions (an older Orchestra) says nothing.
   assert.strictEqual(ctxOf(run('PostToolUse', mcp('trabajo_mine', {}, { currentTasks: [] }, { session_id: 's-versions-none', cwd: dir }))), '');
+});
+
+// ── Pending things told to the assistant, never shown to the person as a problem ─────────────────────────────────────
+test('a subagent\'s commit: the subagent gets the link call; the main conversation one line on its next tool, once; handled → no stop', () => {
+  const dir = repo('nudge');
+  const sid = 's-nudge';
+  focus(sid, dir, 'NU-1');
+  update(sid, dir, 'NU-1');
+  const c = commit(sid, dir, 'from a subagent', { agent: 'ag-n' });
+  assert.match(ctxOf(c.post), /trabajo_commit .*"id":"NU-1"/, 'the subagent: its own commit, right after');
+  // The subagent's next tools: nothing more for it.
+  assert.strictEqual(bash(sid, dir, 'ls', '', 'ag-n'), null);
+  // The main conversation's next tool (here, the Agent call returning): one line and the call, once.
+  const main = run('PostToolUse', { session_id: sid, cwd: dir, hook_event_name: 'PostToolUse', tool_name: 'Agent', tool_input: {}, tool_response: {} });
+  const line = ctxOf(main);
+  assert.ok(line.startsWith('Orchestra: link 1 new commit to NU-1; bring NU-1 up to date'), line);
+  assert.ok(line.includes(`trabajo_commit {"id":"NU-1","commits":[{"repo":"git@github.com:acme/nudge.git","sha":"${c.sha}"}]}`), 'the exact call, no subject');
+  assert.strictEqual(run('PostToolUse', { session_id: sid, cwd: dir, hook_event_name: 'PostToolUse', tool_name: 'Agent', tool_input: {}, tool_response: {} }), null, 'once per state');
+  assert.strictEqual(prompt(sid), null, 'already told: not again at the prompt');
+  // The assistant handles it: no stop.
+  run('PostToolUse', mcp('trabajo_commit', { commits: [{ repo: 'acme/nudge', sha: c.sha }] }, { id: 'NU-1', results: [{ linked: true }] }, { session_id: sid, cwd: dir }));
+  update(sid, dir, 'NU-1');
+  assert.strictEqual(stopNow(sid), null, 'handled: nothing at the stop');
+});
+
+test('at the person\'s next prompt: what the main conversation left, once, as context; the stop then says one short line only if still pending', () => {
+  const dir = repo('prompted');
+  const sid = 's-prompted';
+  focus(sid, dir, 'PR-1');
+  edit(sid, dir);
+  const p1 = prompt(sid);
+  assert.strictEqual(p1.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+  assert.strictEqual(ctxOf(p1), 'Orchestra: bring PR-1 up to date (trabajo_update now/next, or close it).');
+  assert.strictEqual(prompt(sid), null, 'once');
+  assert.strictEqual(said(stopNow(sid)), 'Orchestra: PR-1 needs its update.', 'still pending at the stop: the safety net, one line');
+  assert.strictEqual(stopNow(sid), null);
+  // A session that never used Orchestra: nothing at a prompt.
+  assert.strictEqual(prompt('s-prompted-none'), null);
 });
